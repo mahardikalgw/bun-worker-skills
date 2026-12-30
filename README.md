@@ -8,7 +8,7 @@ any existing application or API.
 
 | Skill | What it does |
 |---|---|
-| [`bun-worker`](bun-worker/SKILL.md) | Build a standalone Bun worker from scratch: queue consumer/producer behind a swappable port (Tencent Cloud Message Queue, Cloudflare Queues, or in-memory), retry/backoff/DLQ, idempotency, structured logging & monitoring, health checks, tests, and deployment. Includes job recipes for notifications, report generation, and data synchronization, plus a runnable starter template. |
+| [`bun-worker`](bun-worker/SKILL.md) | Build a standalone Bun worker from scratch: queue consumer/producer behind a swappable port (Tencent Cloud Message Queue, Cloudflare Queues, or in-memory), retry/backoff/DLQ, idempotency, Opossum circuit breakers, structured logging & monitoring, health checks, tests, and deployment. Includes job recipes for notifications, report generation, and data synchronization. Instruction-only skill — no template files; the agent scaffolds the worker from inline snippets. |
 
 ## bun-worker skill
 
@@ -77,10 +77,11 @@ only — never secret values in chat), and expected volume/timeouts.
 
 > **Important**: a long-running Bun process cannot poll Cloudflare Queues
 > directly — Queues are consumed by Cloudflare Workers. The skill therefore
-> ships a thin forwarder Worker that bridges batches into the Bun worker over
-> authenticated HTTP. The Tencent CMQ adapter is a documented skeleton
-> (signing/SDK code confined to one file); the in-memory and Cloudflare paths
-> are fully implemented in the template.
+> specifies a thin forwarder Worker that bridges batches into the Bun worker
+> over authenticated HTTP (full forwarder snippet in
+> `references/queue-adapters.md`). The Tencent CMQ adapter is a documented
+> skeleton; the in-memory and Cloudflare paths are specified with complete
+> snippets in the references.
 
 ### Job recipes
 
@@ -104,9 +105,10 @@ auth, forwarder contract) are in
 Retry decides *when* a failed job returns; the circuit breaker decides
 whether to call a struggling downstream at all. Every external call goes
 through its own long-lived breaker (one per provider/endpoint, created at
-bootstrap — never per message). Template implementation:
-`src/lib/circuit-breaker.ts`; full guide with tuning and per-job-kind
-examples in [`bun-worker/references/circuit-breaker.md`](bun-worker/references/circuit-breaker.md).
+bootstrap — never per message). Create `src/lib/circuit-breaker.ts` in the
+generated worker from the snippet in
+[`bun-worker/references/circuit-breaker.md`](bun-worker/references/circuit-breaker.md)
+(pattern, tuning, and per-job-kind examples).
 
 ```ts
 import CircuitBreaker from "opossum";
@@ -191,25 +193,35 @@ cp -R bun-worker-skills/bun-worker <your-project>/.agents/skills/bun-worker
 ```
 
 Then ask your agent to build a worker (see examples above); it will load
-`SKILL.md`, copy the template, and ask only what's still undecided.
+`SKILL.md` and scaffold the project from its inline snippets — this skill
+ships no template files.
 
-## Quick start (try the template without an agent)
+## Quick start
+
+There is no template to copy: install the skill (above), then prompt your
+agent with a job, e.g.:
+
+```text
+Create a standalone Bun worker that sends email notifications from a
+Tencent CMQ queue, with retry, idempotency, and a circuit breaker on the
+mail provider.
+```
+
+The agent scaffolds the project layout from `SKILL.md` §2, implements the
+chosen queue adapter behind the port, wires the downstream client, and
+adds tests. In the generated project you then run:
 
 ```bash
-cp -R bun-worker/templates/standalone-worker my-worker
-cd my-worker
-cp .env.example .env        # defaults run locally with QUEUE_DRIVER=memory
 bun install
-bun test                    # 6 tests: happy path, duplicate, retry, DLQ, permanent, circuit breaker opens
+bun test
 bun run typecheck
 bun run start
 curl localhost:8080/health  # {"status":"ok"}
 curl localhost:8080/metrics # counters: received/succeeded/retried/dlq/...
 ```
 
-Then pick your queue in `.env` (`QUEUE_DRIVER=tencent-cmq`, `cloudflare`, or
-`memory`), wire the downstream client in `src/jobs/`, and register handlers
-in `src/jobs/registry.ts`.
+Set env in the generated project's `.env` (start from the variables below;
+the agent documents them in its `.env.example`).
 
 ### Configuration (main variables)
 
@@ -226,7 +238,7 @@ in `src/jobs/registry.ts`.
 | `CMQ_*`, `TENCENT_*` | — | Tencent CMQ queue names & credentials |
 | `INGEST_TOKEN`, `CLOUDFLARE_FORWARDER_URL` | — | Cloudflare forwarder bridge |
 
-Full list with comments lives in the template's `.env.example`. The worker
+Document every variable in the generated worker's `.env.example`. The worker
 fails fast at boot on missing/invalid variables and never prints secret
 values.
 
@@ -234,7 +246,7 @@ values.
 
 - **Local / process manager**: `bun run start` (handles SIGTERM drain;
   give your supervisor a grace period longer than `DRAIN_MS`, default 30s).
-- **Container**: the included Dockerfile (`oven/bun`).
+- **Container**: a Dockerfile based on `oven/bun` (the skill specifies it; scaffold it in the generated project).
 - **Single binary**: `bun build --target=bun` or `--compile`.
 - **Cloudflare path**: additionally deploy the forwarder with
   `wrangler deploy` after creating the queue and DLQ
@@ -251,9 +263,9 @@ values.
   (`startConsumer`, `send`, `sendToDlq`, `stop`, `close`) in one new adapter
   file; handlers and the runner do not change. Document the mapping in
   `bun-worker/references/queue-adapters.md`.
-- **Template changes**: edit `bun-worker/templates/standalone-worker/`, then
-  re-run `bun test` and `bun run typecheck` inside a copy of the template
-  before committing.
+- **Skill snippet changes**: when editing code blocks in `SKILL.md` or
+  `references/`, keep them self-consistent (names, imports, config keys) —
+  agents copy these snippets verbatim into generated workers.
 
 ## Repository layout
 
@@ -266,18 +278,16 @@ bun-worker-skills/
     │   ├── queue-adapters.md           # Tencent CMQ & Cloudflare adapter contracts
     │   ├── circuit-breaker.md          # Opossum circuit breaker pattern, tuning, examples
     │   └── job-recipes.md              # notification / report / sync recipes
-    └── templates/
-        └── standalone-worker/          # runnable Bun worker starter
-            ├── cloudflare-forwarder/   # thin CF Worker bridge (+ wrangler.toml)
-            ├── src/                    # config, http, queues, jobs, lib
-            └── test/
+    └── (instruction-only — no templates/ directory)
 ```
 
 ## Contributing
 
-Issues and PRs welcome. When changing the skill, keep the template runnable:
-`bun test` and `bun run typecheck` must pass, and any new behavior
-(retry, idempotency, timeout, shutdown) needs a test in the template suite.
+Issues and PRs welcome. This repo is instruction-only (no template code):
+changes land in `SKILL.md` and `references/`. Keep snippets consistent and
+accurate (library APIs verified against current docs), and cover new
+behavior (retry, idempotency, circuit breaker, timeout, shutdown) in the
+skill text and its references.
 
 ## License
 

@@ -17,7 +17,7 @@ fail fast (no network, no timeout wait), the runner nacks with backoff, and
 after `resetTimeout` a half-open trial call checks recovery. When the
 provider heals, jobs flow again instead of sitting in DLQ.
 
-## Setup (template: `src/lib/circuit-breaker.ts`)
+## Setup — create `src/lib/circuit-breaker.ts`
 
 One breaker **per downstream** (per provider/endpoint), created once at
 bootstrap — never per message:
@@ -72,13 +72,13 @@ export function isBreakerRejection(err: unknown): err is Error {
 }
 ```
 
-Defaults are env-tunable in the template (`CIRCUIT_TIMEOUT_MS`,
+Defaults are env-tunable in the worker's config (`CIRCUIT_TIMEOUT_MS`,
 `CIRCUIT_RESET_TIMEOUT_MS`, `CIRCUIT_ERROR_THRESHOLD_PERCENTAGE`,
-`CIRCUIT_VOLUME_THRESHOLD`, `CIRCUIT_ROLLING_COUNT_TIMEOUT_MS` — see
-`src/config.ts`). Tune per downstream, not globally, when a provider's
+`CIRCUIT_VOLUME_THRESHOLD`, `CIRCUIT_ROLLING_COUNT_TIMEOUT_MS` — parse them
+in `src/config.ts`). Tune per downstream, not globally, when a provider's
 profile differs.
 
-## Using it in a handler (notification example, from the template)
+## Using it in a handler (notification example)
 
 Wrap the downstream client, keep the existing error classification, and map
 breaker rejections to a **retryable** error so the runner nacks with backoff
@@ -149,14 +149,14 @@ Rules that follow from this shape:
 6. **One breaker per downstream dependency.** Mail provider ≠ push provider
    ≠ storage ≠ sync source. Sharing one breaker lets one sick dependency
    block calls to a healthy one.
-7. **Observe the breaker**: log `open`/`close`/`halfOpen` (template does via
-   events), and expose `breaker.stats` / `breaker.status` beside the
+7. **Observe the breaker**: log `open`/`close`/`halfOpen` via breaker events,
+   and expose `breaker.stats` / `breaker.status` beside the
    `/metrics` counters when alerting on downstream health. Alert on
    "circuit open > N minutes", not on every open.
 8. **Workers must not create a breaker per message/job** — a fresh breaker
    has no failure history and protects nothing. Create at bootstrap, inject
-   into handlers (as the template's `makeEmailHandler(mailer, { breaker })`
-   shows), share across concurrency.
+   into handlers (e.g. `makeEmailHandler(mailer, { breaker })` capturing one
+   shared breaker), share across concurrency.
 
 ## Examples per job kind
 
@@ -204,11 +204,11 @@ Default: no fallback anywhere.
 | `rollingCountTimeout` | 60s | Long incidents → widen so sparse failures still trip |
 
 These are starting points, not constants: state the values chosen and why
-in the delivery summary, especially when they differ from the template.
+in the delivery summary.
 
 ## Testing the breaker
 
-With fakes through the runner (template `test/notification.test.ts` pattern):
+With fakes through the runner (drive `runner.handle(msg)` directly; no timers):
 
 1. Configure a breaker with tiny `volumeThreshold` (e.g. 3),
    `errorThresholdPercentage: 50`, long `resetTimeout` (so it stays open

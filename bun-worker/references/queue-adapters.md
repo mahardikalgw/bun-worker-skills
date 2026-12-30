@@ -1,8 +1,8 @@
 # Queue adapters — Tencent CMQ & Cloudflare Queues
 
-Read this before implementing/changing an adapter. The port is
-`templates/standalone-worker/src/queues/port.ts`; handlers never change when
-the adapter changes. Verify current provider API details against official
+Read this before implementing/changing an adapter. The port interface is in
+SKILL.md §1 (`src/queues/port.ts` in the generated worker); handlers never
+change when the adapter changes. Verify current provider API details against
 docs at build time — names below are the stable concepts, not a substitute
 for checking signatures.
 
@@ -64,7 +64,8 @@ Cloudflare Worker invoked with batches (`batch.messages`, each with
 `ack()` / `retry()`); a long-running Bun process **cannot poll** a
 Cloudflare Queue. Any design claiming otherwise is wrong — stop and fix it.
 
-Required bridge (`templates/standalone-worker/cloudflare-forwarder/`):
+Required bridge — a small forwarder Worker you scaffold yourself
+(`cloudflare-forwarder/worker.ts` in the generated worker project):
 
 ```
 Producer ──send()──▶ Cloudflare Queue ──▶ CF Worker (forwarder)
@@ -84,6 +85,37 @@ Forwarder responsibilities (small, no business logic):
   on 202 → `ack()` all; on non-2xx/network error → `retry()` all.
 - `fetch()` handler: `POST /enqueue` (token-checked) → `env.QUEUE.send(body)`;
   optionally `POST /enqueue-batch`. Nothing else.
+
+Minimal forwarder (write roughly this; no business logic):
+
+```ts
+interface Env { QUEUE: { send(body: unknown): Promise<void> }; WORKER_URL: string; INGEST_TOKEN: string }
+
+export default {
+  async queue(batch, env: Env) {
+    let res: Response;
+    try {
+      res = await fetch(`${env.WORKER_URL}/ingest`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${env.INGEST_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(batch.messages.map((m) => m.body)),
+      });
+    } catch { batch.messages.forEach((m) => m.retry()); return; }
+    batch.messages.forEach((m) => (res.ok ? m.ack() : m.retry()));
+  },
+  async fetch(req: Request, env: Env) {
+    if (req.method !== "POST" || new URL(req.url).pathname !== "/enqueue")
+      return Response.json({ error: "not found" }, { status: 404 });
+    if ((req.headers.get("authorization") ?? "") !== `Bearer ${env.INGEST_TOKEN}`)
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    const body: unknown = await req.json().catch(() => null);
+    if (body === null) return Response.json({ error: "invalid json" }, { status: 400 });
+    await env.QUEUE.send(body);
+    return Response.json({ ok: true }, { status: 201 });
+  },
+};
+```
+
 - Config: queue binding in `wrangler.toml` (`[[queues.producers]]` +
   `[[queues.consumers]]` with `max_batch_size`, `max_retries`,
   `dead_letter_queue` pointing at a DLQ queue). `max_retries` here is the
@@ -113,11 +145,10 @@ steps; the forwarder is ~40 lines — keep it that way, no logic creep.
 
 ## In-memory adapter (dev/tests only)
 
-`queues/in-memory.ts` in the template: array-backed FIFO with the same
-port semantics (ack removes, nack requeues with delay via timer/setTimeout
-ordering, DLQ list inspectable by tests). Durability: none. Use it for
-`bun test` and local smoke runs; never set `QUEUE_DRIVER=memory` in
-production config/docs examples.
+Implement `queues/in-memory.ts` as an array-backed FIFO with the same port
+semantics (ack removes, nack requeues with delay, DLQ list inspectable by
+tests). Durability: none. Use it for `bun test` and local smoke runs;
+never set `QUEUE_DRIVER=memory` in production config/docs examples.
 
 ## Choosing for the user
 

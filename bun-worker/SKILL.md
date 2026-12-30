@@ -11,9 +11,9 @@ user explicitly asks: no imports from another project, no shared DB models,
 no assuming its modules/env. It talks to other systems only through HTTP APIs,
 queue ports, and env-injected config the user provides.
 
-Start from `templates/standalone-worker/` in this skill: copy it to the target
-directory, rename the example job, and swap the queue adapter. Do not copy the
-whole template blindly — adapt names, payload, and downstream clients to the job.
+This skill ships **no template files**: scaffold the project yourself from
+the layout in §2 and the inline snippets in this skill and its references,
+adapted to the job (names, payload, downstream clients, chosen queue).
 
 ## 0. Ask first — only what is genuinely undecided
 
@@ -166,7 +166,7 @@ designed for that. Redelivery is normal operation, not an edge case.
 11. **Circuit breaker on every downstream call (Opossum, mandatory).** Wrap
    each external dependency (mail/push provider, storage, source/destination
    API) in its own long-lived Opossum circuit breaker created at bootstrap
-   (`src/lib/circuit-breaker.ts` in the template) — one breaker per
+   (`src/lib/circuit-breaker.ts`, snippet in references/circuit-breaker.md) — one breaker per
    downstream, never per message. Call it with `breaker.fire(...)`; map
    breaker-generated rejections (open circuit, breaker timeout — detect via
    `CircuitBreaker.isOurError(err)`) to `RetryableError` so the runner nacks
@@ -198,8 +198,8 @@ designed for that. Redelivery is normal operation, not an edge case.
 - Alerting hook: a `onDlq` callback in config/handlers is where the user
   plugs Slack/webhook/email alerting. Log a `level:"error"` line on every
   DLQ send; do not build an alerting system unasked.
-- Circuit-breaker telemetry: log `open`/`close`/`halfOpen` events (template
-  `lib/circuit-breaker.ts` does) and expose breaker `stats`/`status` next to
+- Circuit-breaker telemetry: log `open`/`close`/`halfOpen` events (wire them
+  in `lib/circuit-breaker.ts`) and expose breaker `stats`/`status` next to
   `/metrics`; alert on "circuit open" duration, not on each open.
 
 ## 5. Job recipes
@@ -258,9 +258,10 @@ tests. No network in unit tests.
 ## 8. Workflow when creating a worker
 
 1. Resolve §0 questions (ask only what's missing).
-2. Copy `templates/standalone-worker/` to the target dir; `bun install`.
-3. Pick the adapter (`QUEUE_DRIVER` + delete/ignore the others' files —
-   keep the port and in-memory always for tests).
+2. Scaffold the project in §2's layout (write files from the snippets in
+   this skill + references; `bun install` for `opossum` + `@types/opossum`).
+3. Implement the chosen queue adapter behind the port (§1) — plus the
+   in-memory adapter, which always ships for tests.
 4. Define envelope `type` strings + payload types; write handlers per recipe.
 5. Wire downstream clients behind small interfaces in `jobs/<name>.ts`
    (so tests fake them; real impls read config from env).
