@@ -1,23 +1,240 @@
 # bun-worker-skills
 
-Agent skills for building standalone workers.
+Agent skills for creating standalone background workers — small, independent
+Bun/TypeScript processes triggered by a message queue, with no coupling to
+any existing application or API.
 
-## Skills
+## Skills in this repo
 
-- [`bun-worker`](bun-worker/SKILL.md) — Build standalone Bun/TypeScript
-  workers (not linked to any existing app/API) triggered by a message queue.
-  The queue sits behind a port with swappable adapters for Tencent Cloud
-  Message Queue (CMQ, long-polling) and Cloudflare Queues (via a thin
-  Cloudflare Worker forwarder), plus an in-memory adapter for dev/tests.
-  Covers retry/backoff/DLQ, idempotency, structured logging/monitoring,
-  health checks, tests, and deployment. Includes job recipes for
-  notifications (email/push), report generation, and data synchronization,
-  plus a runnable standalone-worker template.
+| Skill | What it does |
+|---|---|
+| [`bun-worker`](bun-worker/SKILL.md) | Build a standalone Bun worker from scratch: queue consumer/producer behind a swappable port (Tencent Cloud Message Queue, Cloudflare Queues, or in-memory), retry/backoff/DLQ, idempotency, structured logging & monitoring, health checks, tests, and deployment. Includes job recipes for notifications, report generation, and data synchronization, plus a runnable starter template. |
 
-## Install
+## bun-worker skill
+
+### When it triggers
+
+Useful whenever you ask an agent to create any of these:
+
+- a **worker** / background job / queue consumer or producer
+- a **notification sender** (email or push)
+- a **report generator** (PDF/CSV/XLSX/JSON)
+- a **data synchronizer** (pull → transform → upsert)
+- anything "standalone Bun + queue" — even if the queue provider is undecided
+
+Example prompts:
+
+```text
+Create a standalone Bun worker that sends email notifications from a Tencent CMQ queue.
+```
+
+```text
+Buatkan worker Bun standalone untuk generate laporan PDF, trigger dari Cloudflare Queue,
+dengan retry dan idempotency.
+```
+
+```text
+I need a queue worker to sync records from an external API into our database.
+Help me choose between Tencent CMQ and Cloudflare Queues.
+```
+
+### Settled defaults (the skill applies these without re-asking)
+
+- **Runtime**: Bun + TypeScript, standalone project in its own directory.
+  No imports from other projects, no shared models, no framework (no
+  Nest/Fastify inside the worker). Talks to the outside only via HTTP APIs,
+  queue ports, and env-injected config.
+- **Trigger**: message queue (at-least-once delivery assumed everywhere).
+- **Reliability**: retry with exponential backoff + jitter, capped attempts,
+  dead-letter handling, poison-pill protection.
+- **Idempotency**: every job is claimed by a deterministic idempotency key
+  before any side effect, so redeliveries never duplicate work.
+- **Observability**: structured JSON logging with correlation IDs, plus
+  `/health`, `/ready`, and `/metrics` endpoints.
+- **Tests & deployment**: `bun:test` suite with fake downstreams, Dockerfile,
+  and `bun build` single-binary instructions.
+
+The skill asks you only about genuinely undecided choices: which queue,
+which job kind/provider, payload shape, downstream APIs (env var *names*
+only — never secret values in chat), and expected volume/timeouts.
+
+### At a glance
+
+| | Tencent CMQ | Cloudflare Queues | In-memory |
+|---|---|---|---|
+| Adapter | `queues/tencent-cmq.ts` | `queues/cloudflare.ts` + forwarder Worker | `queues/in-memory.ts` |
+| How messages arrive | Bun long-polls `ReceiveMessage` | CF Worker forwarder POSTs batches to Bun `/ingest` | In-process array |
+| Ack | `DeleteMessage` (receipt handle) | Forwarder `ack()` after Bun returns 202 | Remove from array |
+| Retry on failure | Visibility timeout / nack | Forwarder `retry()` → queue redelivery | Requeue with delay |
+| DLQ | CMQ dead-letter queue | CF `dead_letter_queue` binding | Inspectable list (tests) |
+| Extra deployable | None | Tiny forwarder Worker (~60 lines) | — |
+| Use for | Plain server/VPS polling | Already on Cloudflare / edge producers | Dev & tests only |
+
+> **Important**: a long-running Bun process cannot poll Cloudflare Queues
+> directly — Queues are consumed by Cloudflare Workers. The skill therefore
+> ships a thin forwarder Worker that bridges batches into the Bun worker over
+> authenticated HTTP. The Tencent CMQ adapter is a documented skeleton
+> (signing/SDK code confined to one file); the in-memory and Cloudflare paths
+> are fully implemented in the template.
+
+### Job recipes
+
+One handler per job kind, registered by a stable `type` string
+(e.g. `notification.email.send`). Full payloads, idempotency keys, error
+classification, and test cases per recipe live in
+[`bun-worker/references/job-recipes.md`](bun-worker/references/job-recipes.md).
+
+| Job kind | `type` | Core pattern |
+|---|---|---|
+| Email / push notification | `notification.email.send`, `notification.push.send` | Claim idempotency → call provider behind an interface → log provider id (never body/tokens) |
+| Report generation | `report.generate` | Fetch → build → publish to staging key → final destination; deterministic artifact key makes replays safe |
+| Data synchronization | `sync.run`, `sync.entity` | Cursor per page; upsert with version guard; advance cursor only after the page commits |
+
+Provider details for both queues (visibility timeouts, DLQ configuration,
+auth, forwarder contract) are in
+[`bun-worker/references/queue-adapters.md`](bun-worker/references/queue-adapters.md).
+
+### How a generated worker is structured
+
+```text
+<your-worker-project>/
+├── package.json            # bun run dev / start / test / typecheck
+├── Dockerfile              # oven/bun based
+├── .env.example            # every variable documented, placeholders only
+└── src/
+    ├── index.ts            # bootstrap + graceful shutdown
+    ├── config.ts           # env parsing, fail-fast validation
+    ├── http.ts             # /health /ready /metrics (+ /ingest for Cloudflare)
+    ├── queues/             # port.ts · in-memory.ts · tencent-cmq.ts · cloudflare.ts
+    ├── jobs/               # registry.ts + one handler file per job kind
+    └── lib/                # logger · errors (Retryable/Permanent) · idempotency · runner
+```
+
+```mermaid
+flowchart LR
+  P[Producer] -->|send envelope| Q{QueuePort}
+  Q --> R[Runner]
+  R -->|claim idempotencyKey| S[(Idempotency store)]
+  R --> H[Job handler]
+  H --> D[Downstream API<br/>email · push · storage · DB]
+  R -->|success| A[Ack]
+  R -->|retryable| N[Nack + backoff]
+  R -->|permanent / max attempts| DLQ[Dead-letter queue]
+```
+
+Semantics the runner enforces for every message: claim before side effects,
+ack only after success is persisted, permanent errors go straight to DLQ,
+retryable errors back off with full jitter up to a cap, attempts are capped
+(poison messages cannot loop forever), per-job timeout via `AbortController`,
+bounded concurrency, and graceful drain on `SIGTERM`/`SIGINT`.
+
+## Installation
+
+Requirements: [Bun](https://bun.sh) 1.x and an agent that supports skills
+(SKILL.md format).
+
+**Via the skills CLI** (recommended):
 
 ```bash
 npx skills add mahardikalgw/bun-worker-skills
 ```
 
-or copy the `bun-worker/` folder into your project's `.agents/skills/`.
+**Manually** — copy the skill folder into your project's skills directory:
+
+```bash
+git clone https://github.com/mahardikalgw/bun-worker-skills.git
+cp -R bun-worker-skills/bun-worker <your-project>/.agents/skills/bun-worker
+```
+
+Then ask your agent to build a worker (see examples above); it will load
+`SKILL.md`, copy the template, and ask only what's still undecided.
+
+## Quick start (try the template without an agent)
+
+```bash
+cp -R bun-worker/templates/standalone-worker my-worker
+cd my-worker
+cp .env.example .env        # defaults run locally with QUEUE_DRIVER=memory
+bun install
+bun test                    # 5 tests: happy path, duplicate, retry, DLQ, permanent
+bun run typecheck
+bun run start
+curl localhost:8080/health  # {"status":"ok"}
+curl localhost:8080/metrics # counters: received/succeeded/retried/dlq/...
+```
+
+Then pick your queue in `.env` (`QUEUE_DRIVER=tencent-cmq`, `cloudflare`, or
+`memory`), wire the downstream client in `src/jobs/`, and register handlers
+in `src/jobs/registry.ts`.
+
+### Configuration (main variables)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QUEUE_DRIVER` | `memory` | `memory` \| `tencent-cmq` \| `cloudflare` |
+| `PORT` | `8080` | Health/metrics (and `/ingest`) HTTP port |
+| `CONCURRENCY` | `5` | Max jobs processed at once |
+| `JOB_TIMEOUT_MS` | `60000` | Per-job timeout (abort signal) |
+| `MAX_ATTEMPTS` | `5` | Deliveries before DLQ |
+| `BACKOFF_BASE_MS` / `BACKOFF_CAP_MS` | `1000` / `300000` | Exponential backoff with jitter |
+| `IDEMPOTENCY_DRIVER` | `memory` | `memory` \| `sqlite` (Bun SQLite file) |
+| `IDEMPOTENCY_TTL_MS` | `3600000` | In-flight claim expiry |
+| `CMQ_*`, `TENCENT_*` | — | Tencent CMQ queue names & credentials |
+| `INGEST_TOKEN`, `CLOUDFLARE_FORWARDER_URL` | — | Cloudflare forwarder bridge |
+
+Full list with comments lives in the template's `.env.example`. The worker
+fails fast at boot on missing/invalid variables and never prints secret
+values.
+
+### Deployment
+
+- **Local / process manager**: `bun run start` (handles SIGTERM drain;
+  give your supervisor a grace period longer than `DRAIN_MS`, default 30s).
+- **Container**: the included Dockerfile (`oven/bun`).
+- **Single binary**: `bun build --target=bun` or `--compile`.
+- **Cloudflare path**: additionally deploy the forwarder with
+  `wrangler deploy` after creating the queue and DLQ
+  (`wrangler queues create jobs && wrangler queues create jobs-dlq`).
+
+## Extending
+
+- **New job kind**: add `src/jobs/<name>.ts` (validate payload → injected
+  downstream interface → classify errors), register its `type` in
+  `registry.ts`, derive a deterministic idempotency key on the producer
+  side, and add tests with the in-memory adapter. New recipes belong in
+  `bun-worker/references/job-recipes.md`.
+- **New queue provider**: implement the `QueuePort` interface
+  (`startConsumer`, `send`, `sendToDlq`, `stop`, `close`) in one new adapter
+  file; handlers and the runner do not change. Document the mapping in
+  `bun-worker/references/queue-adapters.md`.
+- **Template changes**: edit `bun-worker/templates/standalone-worker/`, then
+  re-run `bun test` and `bun run typecheck` inside a copy of the template
+  before committing.
+
+## Repository layout
+
+```text
+bun-worker-skills/
+├── README.md
+└── bun-worker/
+    ├── SKILL.md                        # the skill itself
+    ├── references/
+    │   ├── queue-adapters.md           # Tencent CMQ & Cloudflare adapter contracts
+    │   └── job-recipes.md              # notification / report / sync recipes
+    └── templates/
+        └── standalone-worker/          # runnable Bun worker starter
+            ├── cloudflare-forwarder/   # thin CF Worker bridge (+ wrangler.toml)
+            ├── src/                    # config, http, queues, jobs, lib
+            └── test/
+```
+
+## Contributing
+
+Issues and PRs welcome. When changing the skill, keep the template runnable:
+`bun test` and `bun run typecheck` must pass, and any new behavior
+(retry, idempotency, timeout, shutdown) needs a test in the template suite.
+
+## License
+
+No license file yet — all rights reserved by default. Add one before reusing
+in distributed projects.
