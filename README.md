@@ -47,6 +47,11 @@ Help me choose between Tencent CMQ and Cloudflare Queues.
 - **Trigger**: message queue (at-least-once delivery assumed everywhere).
 - **Reliability**: retry with exponential backoff + jitter, capped attempts,
   dead-letter handling, poison-pill protection.
+- **Circuit breaker**: every downstream call (mail/push provider, storage,
+  source/destination API) goes through its own long-lived
+  [Opossum](https://www.npmjs.com/package/opossum) circuit breaker — failures
+  open the circuit and calls fail fast as retryable instead of hammering a
+  down provider. See the dedicated section below.
 - **Idempotency**: every job is claimed by a deterministic idempotency key
   before any side effect, so redeliveries never duplicate work.
 - **Observability**: structured JSON logging with correlation IDs, plus
@@ -94,6 +99,45 @@ Provider details for both queues (visibility timeouts, DLQ configuration,
 auth, forwarder contract) are in
 [`bun-worker/references/queue-adapters.md`](bun-worker/references/queue-adapters.md).
 
+### Circuit breaker (Opossum) — example usage
+
+Retry decides *when* a failed job returns; the circuit breaker decides
+whether to call a struggling downstream at all. Every external call goes
+through its own long-lived breaker (one per provider/endpoint, created at
+bootstrap — never per message). Template implementation:
+`src/lib/circuit-breaker.ts`; full guide with tuning and per-job-kind
+examples in [`bun-worker/references/circuit-breaker.md`](bun-worker/references/circuit-breaker.md).
+
+```ts
+import CircuitBreaker from "opossum";
+import { createCircuitBreaker, isBreakerRejection } from "./lib/circuit-breaker";
+
+// One breaker per downstream. cache:false — identical args must still execute.
+const mailBreaker = createCircuitBreaker("mailer", (msg) => mailer.send(msg), {
+  timeoutMs: 10_000, resetTimeoutMs: 30_000,
+  errorThresholdPercentage: 50, volumeThreshold: 5, rollingCountTimeoutMs: 60_000,
+});
+
+try {
+  const result = await mailBreaker.fire(payload);
+} catch (err) {
+  if (isBreakerRejection(err)) {
+    // Open circuit / breaker timeout: fail fast as RETRYABLE (runner nacks
+    // with backoff). Never DLQ on breaker rejection — the job is healthy,
+    // the provider is not.
+    throw new RetryableError(`circuit breaker rejected call: ${err.message}`, 30_000);
+  }
+  // ...existing classification: provider 4xx -> PermanentError, else RetryableError
+}
+```
+
+Same pattern per job kind: notification = one breaker per mail/push
+provider; report = separate breakers for the data source and for
+storage/delivery; sync = source breaker + destination breaker, cursor
+advances only after the destination call succeeds. No fallback that fakes
+success for sends/writes (fallback only for idempotent reads, logged).
+Options are env-tunable via `CIRCUIT_*` variables.
+
 ### How a generated worker is structured
 
 ```text
@@ -107,7 +151,7 @@ auth, forwarder contract) are in
     ├── http.ts             # /health /ready /metrics (+ /ingest for Cloudflare)
     ├── queues/             # port.ts · in-memory.ts · tencent-cmq.ts · cloudflare.ts
     ├── jobs/               # registry.ts + one handler file per job kind
-    └── lib/                # logger · errors (Retryable/Permanent) · idempotency · runner
+    └── lib/                # logger · errors · idempotency · runner · circuit-breaker (Opossum)
 ```
 
 ```mermaid
@@ -156,7 +200,7 @@ cp -R bun-worker/templates/standalone-worker my-worker
 cd my-worker
 cp .env.example .env        # defaults run locally with QUEUE_DRIVER=memory
 bun install
-bun test                    # 5 tests: happy path, duplicate, retry, DLQ, permanent
+bun test                    # 6 tests: happy path, duplicate, retry, DLQ, permanent, circuit breaker opens
 bun run typecheck
 bun run start
 curl localhost:8080/health  # {"status":"ok"}
@@ -220,6 +264,7 @@ bun-worker-skills/
     ├── SKILL.md                        # the skill itself
     ├── references/
     │   ├── queue-adapters.md           # Tencent CMQ & Cloudflare adapter contracts
+    │   ├── circuit-breaker.md          # Opossum circuit breaker pattern, tuning, examples
     │   └── job-recipes.md              # notification / report / sync recipes
     └── templates/
         └── standalone-worker/          # runnable Bun worker starter

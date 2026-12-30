@@ -31,5 +31,10 @@ bun run typecheck
 4. Deterministic idempotency key on the producer side:
    `<type>:<entityId>:<action>`.
 5. Add tests in `test/` with the in-memory adapter and fake downstreams.
+6. Wrap every downstream call in a circuit breaker (`src/lib/circuit-breaker.ts`,
+   Opossum — one breaker per downstream, created once at bootstrap; breaker
+   rejections map to `RetryableError`, never DLQ). See the skill's
+   `references/circuit-breaker.md` for the pattern, tuning, and examples
+   per job kind. Env: `CIRCUIT_*` in `.env.example`.
 
 Health/metrics: `GET /health`, `/ready`, `/metrics` on `PORT`.

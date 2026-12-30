@@ -26,7 +26,7 @@ async function main(): Promise<void> {
   };
 
   const registry = createRegistry();
-  registry.set("notification.email.send", makeEmailHandler(mailer));
+  registry.set("notification.email.send", makeEmailHandler(mailer, { breakerConfig: config.circuitBreaker }));
 
   const runner = new Runner(config, registry, store);
 

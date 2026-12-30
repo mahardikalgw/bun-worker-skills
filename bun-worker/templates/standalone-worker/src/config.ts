@@ -1,4 +1,5 @@
 export type QueueDriver = "memory" | "tencent-cmq" | "cloudflare";
+import type { CircuitBreakerConfig } from "./lib/circuit-breaker";
 
 export interface Config {
   queueDriver: QueueDriver;
@@ -13,6 +14,7 @@ export interface Config {
   idempotencyTtlMs: number;
   cmq: { queueName: string; dlqName: string; endpoint: string; region: string; secretId: string; secretKey: string };
   cloudflare: { forwarderUrl: string; ingestToken: string };
+  circuitBreaker: CircuitBreakerConfig;
   drainMs: number;
 }
 
@@ -61,6 +63,13 @@ export function loadConfig(): Config {
       ingestToken: requiredIf("INGEST_TOKEN", isCf),
     },
     drainMs: num("DRAIN_MS", 30_000),
+    circuitBreaker: {
+      timeoutMs: num("CIRCUIT_TIMEOUT_MS", 10_000),
+      resetTimeoutMs: num("CIRCUIT_RESET_TIMEOUT_MS", 30_000),
+      errorThresholdPercentage: num("CIRCUIT_ERROR_THRESHOLD_PERCENTAGE", 50),
+      volumeThreshold: num("CIRCUIT_VOLUME_THRESHOLD", 5),
+      rollingCountTimeoutMs: num("CIRCUIT_ROLLING_COUNT_TIMEOUT_MS", 60_000),
+    },
   };
 }
 

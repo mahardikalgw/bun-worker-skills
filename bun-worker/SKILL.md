@@ -1,6 +1,6 @@
 ---
 name: bun-worker
-description: "Build standalone Bun/TypeScript workers (not linked to any existing app/API) triggered by a message queue. Use when asked to create a worker, background job, queue consumer/producer, notification sender (email/push), report generator, or data synchronizer. Default runtime is Bun standalone; the queue is behind a port with swappable adapters for Tencent Cloud Message Queue (CMQ, long-polling) and Cloudflare Queues (via a thin Cloudflare Worker forwarder), plus an in-memory adapter for dev/tests. Covers retry/backoff/DLQ, idempotency, structured logging/monitoring, health checks, tests, and deployment."
+description: "Build standalone Bun/TypeScript workers (not linked to any existing app/API) triggered by a message queue. Use when asked to create a worker, background job, queue consumer/producer, notification sender (email/push), report generator, or data synchronizer. Default runtime is Bun standalone; the queue is behind a port with swappable adapters for Tencent Cloud Message Queue (CMQ, long-polling) and Cloudflare Queues (via a thin Cloudflare Worker forwarder), plus an in-memory adapter for dev/tests. Covers retry/backoff/DLQ, idempotency, Opossum circuit breakers on every downstream call, structured logging/monitoring, health checks, tests, and deployment."
 ---
 
 # Bun Worker (standalone)
@@ -106,13 +106,15 @@ Selection is config, not code branching in handlers:
     lib/errors.ts         # RetryableError vs PermanentError
     lib/idempotency.ts    # IdempotencyStore port + in-memory / Bun SQLite impls
     lib/runner.ts         # poll loop, bounded concurrency, timeout, ack/nack policy
+    lib/circuit-breaker.ts # Opossum factory: one breaker per downstream (references/circuit-breaker.md)
   test/
     <job-name>.test.ts    # bun:test, in-memory queue, fake downstream clients
 ```
 
 Keep it boring: no framework (no Nest/Fastify) inside a standalone worker.
-Bun.serve for the tiny HTTP surface; `bun:test` for tests. Add a dependency
-only when it replaces real work (e.g. a mail/push SDK the user chose).
+Bun.serve for the tiny HTTP surface; `bun:test` for tests. Dependencies stay
+minimal: `opossum` (circuit breakers on downstream calls, mandatory) plus a
+mail/push/storage SDK only when the user chose that provider.
 
 ## 3. Non-negotiable job semantics
 
@@ -161,6 +163,19 @@ designed for that. Redelivery is normal operation, not an edge case.
    already chosen). Invalid shape = `PermanentError` → DLQ with reason.
 10. **Shutdown-safe idempotency TTL.** In-flight marks expire
     (`IDEMPOTENCY_TTL_MS`, default 1h) so a crashed worker's job can run again.
+11. **Circuit breaker on every downstream call (Opossum, mandatory).** Wrap
+   each external dependency (mail/push provider, storage, source/destination
+   API) in its own long-lived Opossum circuit breaker created at bootstrap
+   (`src/lib/circuit-breaker.ts` in the template) — one breaker per
+   downstream, never per message. Call it with `breaker.fire(...)`; map
+   breaker-generated rejections (open circuit, breaker timeout — detect via
+   `CircuitBreaker.isOurError(err)`) to `RetryableError` so the runner nacks
+   with backoff instead of DLQ-ing healthy jobs during an outage.
+   `cache: false` always for side-effecting calls; no fallback that fakes
+   success for sends/writes (fallback only for idempotent reads, logged).
+   Breaker timeout ≤ job timeout. Full pattern, tuning, per-job-kind
+   examples, and testing: `references/circuit-breaker.md` — read it before
+   wiring any downstream client.
 
 ## 4. Logging & monitoring (always)
 
@@ -183,6 +198,9 @@ designed for that. Redelivery is normal operation, not an edge case.
 - Alerting hook: a `onDlq` callback in config/handlers is where the user
   plugs Slack/webhook/email alerting. Log a `level:"error"` line on every
   DLQ send; do not build an alerting system unasked.
+- Circuit-breaker telemetry: log `open`/`close`/`halfOpen` events (template
+  `lib/circuit-breaker.ts` does) and expose breaker `stats`/`status` next to
+  `/metrics`; alert on "circuit open" duration, not on each open.
 
 ## 5. Job recipes
 
@@ -259,6 +277,9 @@ tests. No network in unit tests.
 - Handler imports a queue SDK, or queue code lives inside a handler.
 - Ack before side effects, or no idempotency claim before side effects.
 - Catch-all `catch` that retries everything (permanent errors looping).
+- Downstream call without a circuit breaker, a breaker created per message,
+  `cache: true` on side-effecting calls, a fallback that fakes success for
+  sends/writes, or breaker rejections classified as permanent/DLQ.
 - `console.log` scattered in handlers; secrets/PII in log lines.
 - Unbounded concurrency or unbounded batch `Promise.all`.
 - Tests hitting real cloud/email/push endpoints.

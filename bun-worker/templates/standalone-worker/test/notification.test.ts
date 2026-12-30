@@ -1,19 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config";
 import { MemoryIdempotencyStore } from "../src/lib/idempotency";
+import { createCircuitBreaker, type CircuitBreakerConfig } from "../src/lib/circuit-breaker";
 import { Runner } from "../src/lib/runner";
 import { createRegistry } from "../src/jobs/registry";
-import { makeEmailHandler, type Mailer } from "../src/jobs/notification";
+import { makeEmailHandler, type EmailJobPayload, type Mailer } from "../src/jobs/notification";
 import { InMemoryQueue } from "../src/queues/in-memory";
 import { newEnvelope, type IncomingMessage, type JobEnvelope } from "../src/queues/port";
 
-function setup(mailer: Mailer) {
+function setup(mailer: Mailer, breakerConfig?: CircuitBreakerConfig) {
   const config = loadConfig();
   const registry = createRegistry();
-  registry.set("notification.email.send", makeEmailHandler(mailer));
+  const breaker = createCircuitBreaker("mailer-test", (msg: EmailJobPayload) => mailer.send(msg), breakerConfig);
+  registry.set("notification.email.send", makeEmailHandler(mailer, { breaker, breakerConfig }));
   const runner = new Runner(config, registry, new MemoryIdempotencyStore());
   const queue = new InMemoryQueue(); // only its DLQ list is asserted on
-  return { runner, queue };
+  return { runner, queue, breaker };
 }
 
 function emailEnvelope(payloadOverrides: Record<string, unknown> = {}) {
@@ -121,5 +123,31 @@ describe("notification worker", () => {
     expect(result).toBe("dlq");
     expect(calls).toBe(0);
     expect(outcome.dlqReason).toContain("permanent");
+  });
+
+  test("circuit breaker opens after repeated failures and fails fast as retry (not DLQ)", async () => {
+    let calls = 0;
+    const { runner, queue, breaker } = setup(
+      {
+        async send() {
+          calls++;
+          throw Object.assign(new Error("upstream 503"), { status: 503 });
+        },
+      },
+      // Long resetTimeout keeps the circuit open for the test duration —
+      // deterministic, no real-time sleeps.
+      { timeoutMs: 10_000, resetTimeoutMs: 60_000, errorThresholdPercentage: 50, volumeThreshold: 3, rollingCountTimeoutMs: 60_000 },
+    );
+    for (let i = 0; i < 3; i++) {
+      const result = await runner.handle(fakeMessage(emailEnvelope(), queue.dlq).msg);
+      expect(result).toBe("retry");
+    }
+    expect(calls).toBe(3);
+    expect(breaker.opened).toBe(true);
+    const next = fakeMessage(emailEnvelope(), queue.dlq);
+    const result = await runner.handle(next.msg);
+    expect(result).toBe("retry"); // breaker rejection is retryable, never DLQ
+    expect(next.outcome.dlqReason).toBeUndefined();
+    expect(calls).toBe(3); // fast-fail: downstream not called while open
   });
 });

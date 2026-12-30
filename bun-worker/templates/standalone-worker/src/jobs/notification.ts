@@ -1,4 +1,10 @@
+import type CircuitBreaker from "opossum";
 import { PermanentError, RetryableError } from "../lib/errors";
+import {
+  createCircuitBreaker,
+  isBreakerRejection,
+  type CircuitBreakerConfig,
+} from "../lib/circuit-breaker";
 import type { JobContext, JobHandler } from "./registry";
 
 // In-process guard: mailer errors are Errors, optionally carrying HTTP status.
@@ -45,13 +51,30 @@ function validate(payload: unknown): EmailJobPayload {
   };
 }
 
-export function makeEmailHandler(mailer: Mailer): JobHandler {
+export function makeEmailHandler(
+  mailer: Mailer,
+  options: {
+    /** Pre-built breaker for this mailer (created once at bootstrap). */
+    breaker?: CircuitBreaker<[EmailJobPayload], { providerId: string }>;
+    breakerConfig?: CircuitBreakerConfig;
+  } = {},
+): JobHandler {
+  const sendBreaker =
+    options.breaker ??
+    createCircuitBreaker("mailer", (msg: EmailJobPayload) => mailer.send(msg), options.breakerConfig);
+  const resetMs = options.breakerConfig?.resetTimeoutMs ?? 30_000;
   return async (raw, ctx: JobContext) => {
     const payload = validate(raw);
     let result: { providerId: string };
     try {
-      result = await mailer.send(payload);
+      result = await sendBreaker.fire(payload);
     } catch (err) {
+      if (isBreakerRejection(err)) {
+        // Open circuit / breaker timeout: fail fast as retryable so the runner
+        // nacks with backoff instead of burning attempts on a down provider.
+        // Never DLQ on breaker rejection.
+        throw new RetryableError(`circuit breaker rejected mailer call: ${err.message}`, resetMs);
+      }
       const status = errorStatus(err);
       if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
         throw new PermanentError(`mailer rejected message (${status}): ${errorMessage(err)}`);
